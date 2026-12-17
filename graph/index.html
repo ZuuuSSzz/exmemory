@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>EXmemory</title>
+<link rel="stylesheet" href="app.css">
+</head>
+<body>
+<div class="wrap">
+
+<header>
+  <div class="brand">EXmemory</div>
+  <div class="counts" id="counts">loading…</div>
+</header>
+
+<section class="decide" id="decide">
+  <h2 class="zone">Needs a decision <span class="n" id="c-decide">0</span></h2>
+  <div id="l-decide"></div>
+</section>
+
+<div class="searchrow">
+  <input type="search" id="q" placeholder="185.220.101[.]47, invoice-acme.example, INC-2026-0142…"
+         autocomplete="off" spellcheck="false" aria-label="Search team memory">
+  <div class="hint">Defanged input works. No record is a useful answer — it means the indicator is new.</div>
+</div>
+
+<div class="cols">
+  <nav>
+    <h2 class="zone">View</h2>
+    <ul>
+      <li><button class="navrow" id="btn-map">
+        <div class="t">Map</div><div class="s">whole corpus, one canvas</div></button></li>
+    </ul>
+    <h2 class="zone">Cases <span class="n" id="c-cases"></span></h2>
+    <ul id="l-cases"></ul>
+    <h2 class="zone">Recent <span class="n" id="c-recent"></span></h2>
+    <ul id="l-recent"></ul>
+  </nav>
+
+  <main id="detail">
+    <div class="empty" id="d-empty">
+      Search an indicator, or pick a case on the left.<br><br>
+      The graph draws the neighbourhood of one node — never the whole corpus.
+    </div>
+    <div id="d-body" hidden></div>
+  </main>
+</div>
+
+</div>
+<script type="module" src="app.js"></script>
+</body>
+</html>

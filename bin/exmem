@@ -1,0 +1,964 @@
+#!/usr/bin/env node
+/**
+ * exmem — the one command agents call.
+ *
+ *   exmem lookup <ioc>            what does the team already know about this?
+ *   exmem pivot <ioc> [--hops N]  walk the graph outward
+ *   exmem case <CASE-ID>          a case timeline + linked cases
+ *   exmem search <text>           literal substring over claims and findings
+ *   exmem ask "<question>"        assemble the material a question needs
+ *   exmem recent [--limit N]      newest findings
+ *   exmem push --file <path>      validate -> gate -> write -> reindex
+ *   exmem approve <finding-id>    release a staged finding from _pending/
+ *   exmem stats                   corpus summary
+ *
+ * Global flags:  --json    machine-readable output
+ *                --lab     use the training corpus under lab/
+ *                --local   ignore the configured server, use this repo's store
+ *                --root    brain root (overrides config and --local)
+ *
+ * Flags work in any position: `exmem --json lookup 1.2.3.4` and
+ * `exmem lookup 1.2.3.4 --json` are equivalent.
+ *
+ * Input is refanged and normalized, so `185.220.101[.]47`, `185.220.101.47`
+ * and `ipv4:185.220.101.47` all resolve to the same node.
+ *
+ * Zero dependencies. Node 18+.
+ */
+
+import { readFileSync, writeFileSync, existsSync, mkdirSync, readdirSync, statSync, rmSync } from "node:fs";
+import { join, dirname, relative, basename } from "node:path";
+import { fileURLToPath } from "node:url";
+import { spawnSync } from "node:child_process";
+import { homedir, tmpdir } from "node:os";
+import { loadFinding, splitObservable, slugify, harvestGaps } from "./lib/finding.mjs";
+
+const HERE = join(fileURLToPath(new URL(".", import.meta.url)));
+const argv = process.argv.slice(2);
+
+// Flags that take a value. Everything not listed here is boolean and must NOT
+// consume the following argument — otherwise `exmem --json lookup 1.2.3.4`
+// swallows "lookup" and reports "unknown command: 1.2.3.4".
+const VALUE_FLAGS = new Set(["root", "remote", "ssh", "author", "config",
+                             "file", "hops", "limit"]);
+
+function flag(name, def = null) {
+  const i = argv.indexOf(`--${name}`);
+  if (i === -1) return def;
+  if (!VALUE_FLAGS.has(name)) return true;
+  const v = argv[i + 1];
+  return v && !v.startsWith("--") ? v : true;
+}
+const JSONOUT = argv.includes("--json");
+
+// ---------------------------------------------------------------- config
+//
+// Config is LAYERED, later wins:
+//   <repo>/exmem.conf   team defaults, tracked in git
+//   <repo>/.exmem.conf  machine override, untracked
+//   ~/.exmem.conf       personal — this is where `author` goes
+//   $EXMEM_CONFIG       explicit override
+//   EXMEM_* env vars
+//   --remote/--root/--author flags
+//
+// Format is `key = value` with `#` comments.
+
+function readConfFile(p, cfg) {
+  if (!p || !existsSync(p)) return false;
+  for (const raw of readFileSync(p, "utf8").split("\n")) {
+    const m = /^\s*([a-z_]+)\s*=\s*(.*?)\s*$/i.exec(raw.replace(/#.*$/, ""));
+    if (m && m[2]) cfg[m[1].toLowerCase()] = m[2];
+  }
+  return true;
+}
+
+function loadConfig() {
+  const cfg = { ssh: "ssh" };
+
+  // Config files LAYER, they do not replace each other. The team's server
+  // address belongs in the repo where it is version-controlled and updated
+  // once for everybody; only `author` differs per person and belongs at home.
+  //
+  // Before this layered, every analyst hand-wrote all three keys — and if they
+  // skipped it, `exmem` silently ran against a local store that did not exist
+  // and reported "no memory found" as though that were the truth.
+  const sources = [];
+  if (readConfFile(join(HERE, "..", "exmem.conf"), cfg)) sources.push("repo");
+  if (readConfFile(join(HERE, "..", ".exmem.conf"), cfg)) sources.push("repo-local");
+  if (readConfFile(join(homedir(), ".exmem.conf"), cfg)) sources.push("home");
+  if (readConfFile(process.env.EXMEM_CONFIG, cfg)) sources.push("EXMEM_CONFIG");
+  cfg._file = sources.length ? sources.join(" + ") : null;
+  for (const [env, key] of [["EXMEM_REMOTE", "remote"], ["EXMEM_ROOT", "root"],
+                            ["EXMEM_AUTHOR", "author"], ["EXMEM_SSH", "ssh"]]) {
+    if (process.env[env]) cfg[key] = process.env[env];
+  }
+  for (const key of ["remote", "root", "author", "ssh"]) {
+    const v = flag(key);
+    if (v && v !== true) cfg[key] = v;
+  }
+  // --local means "use the store in this repo", which is how an analyst reaches
+  // the lab corpus once their config points at the team server. Dropping only
+  // `remote` would leave the server's `root` behind and send us looking for
+  // /srv/exmemory on a laptop. An explicit --root still wins.
+  if (argv.includes("--local")) {
+    delete cfg.remote;
+    if (!flag("root")) delete cfg.root;
+  }
+  // --lab is --local pointed at the training corpus. It exists because the lab
+  // now lives in a subdirectory of the toolchain, so "the repo" and "the lab"
+  // are no longer the same path and analysts should not have to type either.
+  if (argv.includes("--lab")) {
+    delete cfg.remote;
+    cfg.root = join(HERE, "..", "lab");
+  }
+  return cfg;
+}
+
+const CFG = loadConfig();
+const ROOT = CFG.root && !CFG.remote ? CFG.root : (flag("root") || join(HERE, ".."));
+
+const positional = [];
+for (let i = 0; i < argv.length; i++) {
+  const a = argv[i];
+  if (a.startsWith("--")) {
+    // Only a value-taking flag consumes what follows it.
+    if (VALUE_FLAGS.has(a.slice(2)) && argv[i + 1] && !argv[i + 1].startsWith("--")) i++;
+    continue;
+  }
+  positional.push(a);
+}
+const cmd = positional[0];
+
+// ---------------------------------------------------------------- normalize
+
+/** Undo analyst defanging. `hxxp://acme[.]example` -> `http://acme.example` */
+export function refang(s) {
+  return String(s)
+    .replace(/h(?:xx|XX)p/gi, "http")
+    .replace(/\[\.\]|\(\.\)|\{\.\}/g, ".")
+    .replace(/\[:\]/g, ":")
+    .replace(/\[@\]|\(at\)/gi, "@")
+    .replace(/\[\/\/\]/g, "//")
+    .trim();
+}
+
+/** Apply SCHEMA.md §3 normalization for a known type. */
+function normalizeValue(type, v) {
+  switch (type) {
+    case "domain": return v.toLowerCase().replace(/\.$/, "");
+    case "email": case "ipv6": case "md5": case "sha1": case "sha256":
+    case "jarm": case "ja3": case "cert-sha1":
+      return v.toLowerCase();
+    case "cve": case "attack": case "cwe": return v.toUpperCase();
+    case "asn": return v.replace(/^as/i, "");
+    case "url": {
+      const m = /^([a-z]+):\/\/([^/]+)(.*)$/i.exec(v);
+      return m ? `${m[1].toLowerCase()}://${m[2].toLowerCase()}${m[3]}` : v;
+    }
+    default: return v;
+  }
+}
+
+/** Accept `type:value` or a bare value; return { type|null, value }. */
+function parseQuery(raw) {
+  const s = refang(raw);
+  const p = splitObservable(s);
+  if (p && KNOWN_TYPES.has(p.type)) {
+    return { type: p.type, value: normalizeValue(p.type, p.value) };
+  }
+  return { type: null, value: s };
+}
+
+const KNOWN_TYPES = new Set(["ipv4", "ipv6", "cidr", "domain", "url", "email", "md5",
+  "sha1", "sha256", "ssdeep", "asn", "jarm", "ja3", "ja4", "cert-sha1", "cve",
+  "mutex", "regkey", "filename", "useragent", "wallet", "attack", "cwe"]);
+
+// ---------------------------------------------------------------- load index
+
+function die(msg, code = 1) {
+  if (JSONOUT) console.log(JSON.stringify({ error: msg }));
+  else console.error(msg);
+  process.exit(code);
+}
+
+function walk(p) {
+  if (!existsSync(p)) return [];
+  if (statSync(p).isFile()) return p.endsWith(".md") ? [p] : [];
+  return readdirSync(p).flatMap(e => walk(join(p, e)));
+}
+
+/** Read every generated observable node. The index is the query surface. */
+function loadObservables() {
+  const dir = join(ROOT, "observables");
+  if (!existsSync(dir)) {
+    // Distinguish "index not built" from "you are not pointed at anything".
+    // Reporting an empty local store as if it were the truth is how an analyst
+    // concludes the team knows nothing, when really they never reached the team.
+    if (!CFG.remote && !existsSync(join(ROOT, "findings"))) {
+      die(`no store at ${ROOT}\n` +
+          `  No server is configured, and there is no local store here.\n` +
+          `  - to reach the team server:  set 'remote' in exmem.conf or ~/.exmem.conf\n` +
+          `  - to use the training data:  exmem --lab <command>\n` +
+          `  - to see what is resolved:   exmem config`);
+    }
+    die(`no observables/ at ${ROOT} — run: node bin/exmem-index.mjs --root ${ROOT}`);
+  }
+  return walk(dir).map(f => {
+    const l = loadFinding(f);
+    return l.error ? null : { ...l.data, file: f, rel: relative(ROOT, f), sections: l.sections };
+  }).filter(Boolean);
+}
+
+function loadFindings() {
+  return walk(join(ROOT, "findings")).map(f => {
+    const l = loadFinding(f);
+    return l.error ? null : {
+      ...l.data, file: f, rel: relative(ROOT, f),
+      claim: (l.sections.Claim || "").replace(/\s+/g, " ").trim(),
+      date: String(l.data.created || "").slice(0, 10),
+      sections: l.sections,
+    };
+  }).filter(Boolean).sort((a, b) => String(b.created).localeCompare(String(a.created)));
+}
+
+// ---------------------------------------------------------------- render
+
+const B = s => `[1m${s}[0m`;
+const DIM = s => `[2m${s}[0m`;
+const plain = !process.stdout.isTTY;
+const b = s => (plain ? s : B(s));
+const dim = s => (plain ? s : DIM(s));
+
+function printNode(n, findings, { hop = false } = {}) {
+  const flags = [];
+  if (n.disputed === true || n.disputed === "true") flags.push("DISPUTED");
+  console.log(`\n${b(n.observable)}`);
+  console.log(`  consensus: ${n.consensus}  confidence: ${n.confidence_agg}  ` +
+              `${n.finding_count} finding(s), ${n.active_count} active` +
+              (flags.length ? `  ${b("[" + flags.join(" ") + "]")}` : ""));
+  console.log(`  seen: ${n.first_seen} .. ${n.last_seen}   cases: ${(n.cases || []).join(", ")}`);
+
+  if (flags.includes("DISPUTED")) {
+    console.log(dim(`  ! active findings do not agree — read both sides before acting`));
+  }
+  if (hop) return;
+
+  const mine = findings.filter(f => (f.observables || []).includes(n.observable));
+  if (mine.length) {
+    console.log(`\n  ${b("Findings")}`);
+    for (const f of mine) {
+      const sup = f.superseded_by_runtime ? "  (superseded)" : "";
+      console.log(`   - ${f.date || String(f.created).slice(0, 10)}  ${f.author}/${f.agent}  ` +
+                  `${b(f.verdict)}/${f.confidence}${sup}`);
+      console.log(`     ${f.claim.slice(0, 150)}${f.claim.length > 150 ? "…" : ""}`);
+      console.log(dim(`     ${f.rel}`));
+    }
+  }
+  const gaps = mine.flatMap(f => harvestGaps(f.sections["Pre-empt"]));
+  if (gaps.length) {
+    console.log(`\n  ${b("Known gaps")} ${dim("(what nobody checked)")}`);
+    for (const g of gaps) console.log(`   - ${g}`);
+  }
+}
+
+// ---------------------------------------------------------------- commands
+
+function cmdLookup() {
+  const raw = positional[1];
+  if (!raw) die("usage: exmem lookup <ioc>");
+  const q = parseQuery(raw);
+  const all = loadObservables();
+
+  const hits = all.filter(n =>
+    q.type ? n.observable === `${q.type}:${q.value}`
+           : String(n.value).toLowerCase() === q.value.toLowerCase());
+
+  if (JSONOUT) {
+    console.log(JSON.stringify({ query: raw, normalized: q, hits: hits.map(h => ({
+      observable: h.observable, consensus: h.consensus, disputed: h.disputed,
+      confidence: h.confidence_agg, findings: h.finding_count, cases: h.cases,
+      first_seen: h.first_seen, last_seen: h.last_seen, file: h.rel,
+    })) }, null, 2));
+    return hits.length ? 0 : 2;
+  }
+
+  if (!hits.length) {
+    console.log(`\nno record of ${b(q.type ? `${q.type}:${q.value}` : q.value)}`);
+    console.log(dim("  nothing in team memory. this is new — enrich it, then push."));
+    return 2;
+  }
+  const findings = loadFindings();
+  const supersededIds = new Set(findings.map(f => f.supersedes).filter(Boolean));
+  for (const f of findings) f.superseded_by_runtime = supersededIds.has(f.id);
+  for (const n of hits) printNode(n, findings);
+  console.log("");
+  return 0;
+}
+
+function cmdPivot() {
+  const raw = positional[1];
+  if (!raw) die("usage: exmem pivot <ioc> [--hops N]");
+  const hops = Number(flag("hops", 2));
+  const q = parseQuery(raw);
+  const all = loadObservables();
+  const byKey = new Map(all.map(n => [n.observable, n]));
+
+  const start = all.find(n =>
+    q.type ? n.observable === `${q.type}:${q.value}`
+           : String(n.value).toLowerCase() === q.value.toLowerCase());
+  if (!start) die(`no record of ${raw}`, 2);
+
+  // Edges come from graph.json — the indexer already deduped typed vs co-occurrence.
+  const gpath = join(ROOT, "graph/graph.json");
+  if (!existsSync(gpath)) die("no graph/graph.json — run: node bin/exmem-index.mjs");
+  const graph = JSON.parse(readFileSync(gpath, "utf8"));
+  const adj = new Map();
+  for (const e of graph.edges) {
+    if (e.kind === "case") continue;
+    for (const [a, x] of [[e.source, e.target], [e.target, e.source]]) {
+      if (!adj.has(a)) adj.set(a, []);
+      adj.get(a).push({ to: x, type: e.type, kind: e.kind });
+    }
+  }
+
+  const seen = new Map([[start.observable, 0]]);
+  const order = [{ key: start.observable, depth: 0, via: null }];
+  for (let i = 0; i < order.length; i++) {
+    const { key, depth } = order[i];
+    if (depth >= hops) continue;
+    for (const e of adj.get(key) || []) {
+      if (seen.has(e.to)) continue;
+      seen.set(e.to, depth + 1);
+      order.push({ key: e.to, depth: depth + 1, via: { from: key, ...e } });
+    }
+  }
+
+  if (JSONOUT) {
+    console.log(JSON.stringify({ start: start.observable, hops, nodes: order.map(o => ({
+      observable: o.key, depth: o.depth, via: o.via,
+      consensus: byKey.get(o.key)?.consensus, disputed: byKey.get(o.key)?.disputed,
+      cases: byKey.get(o.key)?.cases,
+    })) }, null, 2));
+    return 0;
+  }
+
+  console.log(`\n${b("pivot")} from ${b(start.observable)}  (${hops} hop${hops > 1 ? "s" : ""})`);
+  const cases = new Set();
+  for (const o of order) {
+    const n = byKey.get(o.key);
+    (n?.cases || []).forEach(c => cases.add(c));
+    const pad = "  ".repeat(o.depth);
+    const via = o.via ? dim(` <- ${o.via.type}`) : "";
+    const d = n?.disputed === true || n?.disputed === "true" ? b(" [DISPUTED]") : "";
+    console.log(`${pad}${o.depth === 0 ? "*" : "-"} ${o.key}${via}`);
+    if (n) console.log(`${pad}  ${dim(`${n.consensus} · ${n.finding_count} finding(s) · ${(n.cases||[]).join(", ")}`)}${d}`);
+  }
+  console.log(`\n${order.length} node(s) reached across ${cases.size} case(s): ${[...cases].sort().join(", ")}\n`);
+  return 0;
+}
+
+function cmdCase() {
+  const id = positional[1];
+  if (!id) die("usage: exmem case <CASE-ID>");
+  const f = join(ROOT, "cases", `${id}.md`);
+  if (!existsSync(f)) die(`no case ${id}`, 2);
+  if (JSONOUT) {
+    const l = loadFinding(f);
+    console.log(JSON.stringify({ ...l.data, file: relative(ROOT, f) }, null, 2));
+  } else console.log(readFileSync(f, "utf8"));
+  return 0;
+}
+
+function cmdSearch() {
+  const q = positional.slice(1).join(" ").toLowerCase();
+  if (!q) die("usage: exmem search <text>");
+  const hits = loadFindings().filter(f =>
+    (f.claim + " " + Object.values(f.sections).join(" ")).toLowerCase().includes(q));
+
+  if (JSONOUT) {
+    console.log(JSON.stringify({ query: q, hits: hits.map(h => ({
+      id: h.id, case: h.case, author: h.author, verdict: h.verdict,
+      created: h.created, claim: h.claim, file: h.rel })) }, null, 2));
+    return hits.length ? 0 : 2;
+  }
+  if (!hits.length) { console.log(`\nno findings matching "${q}"\n`); return 2; }
+  console.log(`\n${hits.length} finding(s) matching ${b(q)}\n`);
+  for (const h of hits) {
+    console.log(` - ${String(h.created).slice(0, 10)}  ${h.case}  ${h.author}/${h.agent}  ${b(h.verdict)}`);
+    console.log(`   ${h.claim.slice(0, 160)}${h.claim.length > 160 ? "…" : ""}`);
+    console.log(dim(`   ${h.rel}`));
+  }
+  console.log("");
+  return 0;
+}
+
+function cmdRecent() {
+  const limit = Number(flag("limit", 10));
+  const hits = loadFindings().slice(0, limit);
+  if (JSONOUT) { console.log(JSON.stringify(hits.map(h => ({
+    id: h.id, case: h.case, author: h.author, agent: h.agent, verdict: h.verdict,
+    created: h.created, claim: h.claim, file: h.rel })), null, 2)); return 0; }
+  console.log(`\n${b(`${hits.length} most recent`)}\n`);
+  for (const h of hits) {
+    console.log(` - ${String(h.created).slice(0, 10)}  ${h.case}  ${h.author}/${h.agent}  ${b(h.verdict)}/${h.confidence}`);
+    console.log(`   ${h.claim.slice(0, 140)}${h.claim.length > 140 ? "…" : ""}`);
+  }
+  console.log("");
+  return 0;
+}
+
+function cmdStats() {
+  const obs = loadObservables(), fs = loadFindings();
+  const disputed = obs.filter(n => n.disputed === true || n.disputed === "true");
+  const out = {
+    findings: fs.length, observables: obs.length,
+    cases: new Set(fs.map(f => f.case)).size,
+    disputed: disputed.map(n => n.observable),
+    analysts: [...new Set(fs.map(f => f.author))].sort(),
+    agents: [...new Set(fs.map(f => f.agent))].sort(),
+  };
+  if (JSONOUT) { console.log(JSON.stringify(out, null, 2)); return 0; }
+  console.log(`\n${out.findings} findings · ${out.observables} observables · ${out.cases} cases`);
+  console.log(`analysts: ${out.analysts.join(", ")}`);
+  console.log(`agents:   ${out.agents.join(", ")}`);
+  if (disputed.length) {
+    console.log(`\n${b("disputed")}`);
+    for (const n of disputed) console.log(`  ! ${n.observable} -> consensus ${n.consensus}`);
+  }
+  console.log("");
+  return 0;
+}
+
+// ---------------------------------------------------------------- ask
+//
+// Retrieval, not synthesis. `ask` assembles the material a question needs and
+// hands it back; the AGENT writes the answer. That split is deliberate — the
+// analyst already pays for a model in their editor, so putting a second one in
+// the CLI would duplicate a capability we already have, add an API key to a
+// server holding CTI data, and create a second place answers can be generated
+// from (which can then disagree with the first).
+//
+// No embeddings. Term matching plus three expansions — tags, case siblings, and
+// one graph hop — recovers most of what semantic search would give here, at
+// zero infrastructure and, more importantly, zero data egress.
+
+const STOP = new Set(`a an the is are was were be been being do does did done have has had
+  i we us our you your it its this that these those what which who whom when where why how
+  any all some about on in at to for of with from by as and or but not no can could would
+  should may might will just have get got show tell find look see know
+  tak ada apa yang dan atau untuk dari pada dengan kita kami saya awak dia ini itu ke di
+  boleh nak macam mana kenapa siapa bila mana adakah pernah dah sudah`.split(/\s+/));
+
+const stem = t => t.replace(/(ings?|ed|es|s)$/, "");
+
+function terms(q) {
+  const raw = refang(String(q)).toLowerCase().match(/[a-z0-9][a-z0-9._:-]{1,}/g) || [];
+  return [...new Set(raw)].filter(t => t.length > 2 && !STOP.has(t));
+}
+
+/** Does `text` contain the term, or its stem? */
+function hits(text, t) {
+  const s = String(text || "").toLowerCase();
+  return s.includes(t) || (stem(t).length > 3 && s.includes(stem(t)));
+}
+
+function cmdAsk() {
+  const q = positional.slice(1).join(" ");
+  if (!q) die('usage: exmem ask "<question>"');
+  const ts = terms(q);
+  if (!ts.length) die("no searchable terms in that question");
+
+  const findings = loadFindings();
+  const observables = loadObservables();
+  const obsByKey = new Map(observables.map(o => [o.observable, o]));
+
+  // Exact IoC in the question outranks everything — that is the common case.
+  const exact = observables.filter(o =>
+    ts.some(t => String(o.value).toLowerCase() === t || o.observable.toLowerCase() === t));
+
+  const WEIGHT = { observable: 40, claim: 10, tags: 8, case: 6, author: 4, body: 3 };
+  const scored = [];
+  for (const f of findings) {
+    let score = 0;
+    const why = new Set();
+    const body = Object.entries(f.sections)
+      .filter(([k]) => k !== "Claim").map(([, v]) => v).join(" ");
+
+    for (const t of ts) {
+      if ((f.observables || []).some(o => o.toLowerCase().includes(t))) { score += WEIGHT.observable; why.add(t); }
+      if (hits(f.claim, t)) { score += WEIGHT.claim; why.add(t); }
+      if ((f.tags || []).some(g => hits(g, t))) { score += WEIGHT.tags; why.add(t); }
+      if (hits(f.case, t)) { score += WEIGHT.case; why.add(t); }
+      if (hits(f.author, t)) { score += WEIGHT.author; why.add(t); }
+      if (hits(body, t)) { score += WEIGHT.body; why.add(t); }
+    }
+    if (score) scored.push({ f, score, why: [...why], direct: true });
+  }
+  scored.sort((a, b) => b.score - a.score);
+
+  // Expansion 1 — case siblings. A finding rarely stands alone; the rest of its
+  // case is the context that makes it interpretable.
+  const topCases = new Set(scored.slice(0, 5).map(s => s.f.case));
+  const seenIds = new Set(scored.map(s => s.f.id));
+  const context = findings
+    .filter(f => topCases.has(f.case) && !seenIds.has(f.id))
+    .sort((a, b) => String(b.created).localeCompare(String(a.created)));
+
+  // Expansion 2 — observables named by anything matched, plus one graph hop.
+  const obsKeys = new Set();
+  for (const s of scored.slice(0, 8)) for (const o of s.f.observables || []) obsKeys.add(o);
+  for (const o of exact) obsKeys.add(o.observable);
+  const involved = [...obsKeys].map(k => obsByKey.get(k)).filter(Boolean);
+
+  // Open gaps across everything matched — the highest-value output, because it
+  // says where work should start rather than where it has already been done.
+  const gaps = [];
+  for (const s of scored.slice(0, 8)) {
+    for (const g of harvestGaps(s.f.sections["Pre-empt"])) {
+      gaps.push({ finding: s.f.id, gap: g });
+    }
+  }
+
+  if (JSONOUT) {
+    console.log(JSON.stringify({
+      question: q, terms: ts,
+      exact_observables: exact.map(o => ({
+        observable: o.observable, consensus: o.consensus, disputed: o.disputed,
+        confidence: o.confidence_agg, findings: o.finding_count, cases: o.cases, file: o.rel })),
+      matches: scored.map(s => ({
+        id: s.f.id, score: s.score, matched_terms: s.why, case: s.f.case,
+        author: s.f.author, agent: s.f.agent, created: s.f.created,
+        verdict: s.f.verdict, confidence: s.f.confidence, claim: s.f.claim,
+        observables: s.f.observables, tags: s.f.tags || [], file: s.f.rel })),
+      case_context: context.map(f => ({
+        id: f.id, case: f.case, author: f.author, created: f.created,
+        verdict: f.verdict, claim: f.claim, file: f.rel })),
+      observables_involved: involved.map(o => ({
+        observable: o.observable, consensus: o.consensus, disputed: o.disputed,
+        findings: o.finding_count, cases: o.cases, file: o.rel })),
+      open_gaps: gaps,
+      cases: [...topCases].sort(),
+    }, null, 2));
+    return scored.length ? 0 : 2;
+  }
+
+  console.log(`\n${b("ask")}  "${q}"`);
+  console.log(dim(`  terms: ${ts.join(", ")}`));
+
+  if (!scored.length) {
+    console.log(`\nno finding matches those terms.`);
+    console.log(dim("  nothing in team memory covers this — it is genuinely new.\n"));
+    return 2;
+  }
+
+  if (exact.length) {
+    console.log(`\n  ${b("EXACT INDICATOR MATCH")}`);
+    for (const o of exact) {
+      console.log(`   ${o.observable} — ${o.consensus}` +
+        `${o.disputed === true || o.disputed === "true" ? b(" [DISPUTED]") : ""}` +
+        ` · ${o.finding_count} finding(s) · ${(o.cases || []).join(", ")}`);
+    }
+  }
+
+  console.log(`\n  ${b("MATCHED")} ${scored.length} finding(s) across ${topCases.size} case(s)`);
+  for (const s of scored.slice(0, 10)) {
+    console.log(`\n   [${String(s.score).padStart(3)}] ${s.f.date}  ${s.f.author}/${s.f.agent}  ` +
+                `${s.f.case}  ${b(s.f.verdict)}/${s.f.confidence}`);
+    console.log(`         ${dim(s.f.id)}`);
+    console.log(`         ${s.f.claim.slice(0, 160)}${s.f.claim.length > 160 ? "…" : ""}`);
+    console.log(dim(`         matched: ${s.why.join(", ")}`));
+  }
+
+  if (context.length) {
+    console.log(`\n  ${b("SAME CASE")} ${dim("(context, not direct matches)")}`);
+    for (const f of context.slice(0, 6)) {
+      console.log(`   ${f.date}  ${f.author}  ${f.case}  ${f.verdict}  ${dim(f.id)}`);
+      console.log(`      ${f.claim.slice(0, 120)}${f.claim.length > 120 ? "…" : ""}`);
+    }
+  }
+
+  if (involved.length) {
+    console.log(`\n  ${b("OBSERVABLES INVOLVED")}`);
+    for (const o of involved.slice(0, 15)) {
+      console.log(`   ${o.observable} — ${o.consensus}` +
+        `${o.disputed === true || o.disputed === "true" ? b(" [DISPUTED]") : ""} · ${(o.cases || []).join(", ")}`);
+    }
+  }
+
+  if (gaps.length) {
+    console.log(`\n  ${b("OPEN GAPS")} ${dim("(nobody has checked these — start here)")}`);
+    for (const g of gaps.slice(0, 12)) console.log(`   - ${g.gap.slice(0, 150)}`);
+  }
+  console.log("");
+  return 0;
+}
+
+/** Observable -> {cases, disputed}, read from the generated graph. */
+function snapshotGraph() {
+  const p = join(ROOT, "graph/graph.json");
+  if (!existsSync(p)) return new Map();
+  try {
+    const g = JSON.parse(readFileSync(p, "utf8"));
+    return new Map(g.nodes.filter(n => n.kind === "observable")
+      .map(n => [n.id, { cases: n.cases || [], disputed: n.disputed === true }]));
+  } catch { return new Map(); }
+}
+
+/** What changed for the team as a result of this push. */
+function diffGraph(before, after) {
+  const pairKey = cs => {
+    const out = [];
+    const s = [...cs].sort();
+    for (let i = 0; i < s.length; i++)
+      for (let j = i + 1; j < s.length; j++) out.push([s[i], s[j]]);
+    return out;
+  };
+  const priorPairs = new Set();
+  for (const [obs, v] of before) for (const [a, b] of pairKey(v.cases)) priorPairs.add(`${a}|${b}|${obs}`);
+
+  const newLinks = [];
+  for (const [obs, v] of after) {
+    for (const [a, b] of pairKey(v.cases)) {
+      if (!priorPairs.has(`${a}|${b}|${obs}`)) newLinks.push({ a, b, observable: obs });
+    }
+  }
+  return {
+    newLinks,
+    newObservables: [...after.keys()].filter(k => !before.has(k)),
+    nowDisputed: [...after.entries()]
+      .filter(([k, v]) => v.disputed && !before.get(k)?.disputed).map(([k]) => k),
+  };
+}
+
+/**
+ * Print what a newly landed finding connected. Shared by push and approve so
+ * the two report identically — a finding that waited in _pending/ for a week
+ * links the same cases it would have linked on the day it was written.
+ */
+function reportDiscovered(discovered) {
+  if (discovered.newLinks.length) {
+    console.log(`\n  ${b("NEW CROSS-CASE LINKS")}`);
+    for (const l of discovered.newLinks) {
+      console.log(`   * ${l.a} <-> ${l.b}`);
+      console.log(`     via ${l.observable}`);
+    }
+  }
+  if (discovered.newObservables.length) {
+    console.log(`\n  new to team memory: ${discovered.newObservables.join(", ")}`);
+  }
+  if (discovered.nowDisputed.length) {
+    console.log(`\n  ${b("NOW DISPUTED")} ${dim("(this verdict differs from an existing one)")}`);
+    for (const o of discovered.nowDisputed) console.log(`   ! ${o}`);
+  }
+}
+
+function cmdPush() {
+  let src = flag("file");
+
+  // --stdin is how the remote path delivers a finding: the client streams the
+  // file over ssh rather than scp'ing it, so there is no temp file to clean up
+  // on the server and no second transfer step to fail halfway.
+  if (argv.includes("--stdin")) {
+    const buf = readFileSync(0);
+    if (!buf.length) die("--stdin given but nothing on stdin");
+    src = join(tmpdir(), `exmem-in-${process.pid}-${Date.now()}.md`);
+    writeFileSync(src, buf);
+  }
+  if (!src || src === true) die("usage: exmem push --file <path>  (or --stdin)");
+  if (!existsSync(src)) die(`no such file: ${src}`);
+
+  // The client knows the human; the agent often does not. An explicit --author
+  // must agree with the finding, never silently rewrite it.
+  const declaredAuthor = flag("author");
+  if (declaredAuthor && declaredAuthor !== true) {
+    const check = loadFinding(src);
+    if (!check.error && check.data.author && check.data.author !== declaredAuthor) {
+      die(`author mismatch: finding says "${check.data.author}", client is configured as "${declaredAuthor}"`);
+    }
+  }
+
+  // 1. schema — an invalid finding never reaches the gate.
+  // --as-input because the caller's filename is a temp name; we assign the real
+  // one from `id` below, then re-validate at rest.
+  const v = spawnSync(process.execPath, [join(HERE, "exmem-validate.mjs"), src, "--quiet", "--as-input"],
+                      { encoding: "utf8" });
+  if (v.status !== 0) {
+    if (JSONOUT) console.log(JSON.stringify({ decision: "reject", reason: "schema", detail: v.stdout }));
+    else { console.error(v.stdout); console.error("REJECTED — fix the schema errors above."); }
+    return 1;
+  }
+
+  // 2. gate
+  const g = spawnSync(process.execPath, [join(HERE, "exmem-validate.mjs"), src, "--gate", "--as-input"],
+                      { encoding: "utf8" });
+  const decision = (g.stdout.trim().split(/\s+/)[0] || "").toLowerCase();
+  const l = loadFinding(src);
+  const id = l.data.id;
+  const d = String(l.data.created).slice(0, 10).split("-");
+
+  const reason = g.stdout.trim().split("\n").slice(1).join(" ").trim();
+
+  // A rejection must not persist the content it rejected. Writing a TLP:RED
+  // finding into _rejected/ would put it in the shared store — exactly what the
+  // rule forbids. Record only the metadata needed for an audit trail; the
+  // analyst keeps their own copy at `src`.
+  if (decision === "reject") {
+    const stub = join(ROOT, "_rejected", `${id}.txt`);
+    mkdirSync(dirname(stub), { recursive: true });
+    writeFileSync(stub, [
+      `id: ${id}`,
+      `author: ${l.data.author}`,
+      `agent: ${l.data.agent}`,
+      `case: ${l.data.case}`,
+      `created: ${l.data.created}`,
+      `rejected: ${new Date().toISOString().replace(/\.\d{3}Z$/, "Z")}`,
+      `rule: ${reason}`,
+      ``,
+      `Content deliberately NOT stored. The rejected finding never enters the`,
+      `shared store; only this audit record does.`,
+      ``,
+    ].join("\n"));
+    const out = { decision, id, path: relative(ROOT, stub), content_stored: false, gate: reason };
+    if (JSONOUT) console.log(JSON.stringify(out, null, 2));
+    else {
+      console.log(`\n${b("REJECT")}  ${id}`);
+      console.log(`  ${reason}`);
+      console.log(`  audit record: ${out.path}  ${dim("(content NOT stored)")}`);
+      console.log(dim(`  your copy remains at ${src}`));
+      console.log("");
+    }
+    return 3;
+  }
+
+  const dest = decision === "push"
+    ? join(ROOT, "findings", d[0], d[1], d[2], `${id}.md`)
+    : join(ROOT, "_pending", `${id}.md`);
+
+  if (existsSync(dest)) die(`${id} already exists at ${relative(ROOT, dest)} — findings are immutable`);
+  mkdirSync(dirname(dest), { recursive: true });
+  writeFileSync(dest, readFileSync(src));
+
+  // 3. re-validate at rest. The path-derived invariants (id == filename, path
+  // date == id date) only become checkable once the file has landed. If they
+  // fail, the write was wrong — roll it back rather than leave a bad record.
+  //
+  // --root is not optional here: the path checks are expressed relative to the
+  // store root, and without it a push to anywhere but the default store has its
+  // path validated against the wrong root and silently skipped.
+  const post = spawnSync(process.execPath, [join(HERE, "exmem-validate.mjs"), dest, "--quiet", "--root", ROOT],
+                         { encoding: "utf8" });
+  if (post.status !== 0) {
+    rmSync(dest);
+    if (JSONOUT) console.log(JSON.stringify({ decision: "reject", reason: "at-rest validation", detail: post.stdout }));
+    else { console.error(post.stdout); console.error("ROLLED BACK — file removed, store unchanged."); }
+    return 1;
+  }
+
+  // Snapshot the graph BEFORE reindexing so we can tell the analyst what their
+  // finding actually connected. "Pushed OK" is not useful; "this linked two
+  // cases that were unrelated a second ago" is the whole point of the system.
+  const before = snapshotGraph();
+
+  let reindexed = false;
+  if (decision === "push") {
+    const r = spawnSync(process.execPath, [join(HERE, "exmem-index.mjs"), "--quiet", "--root", ROOT],
+                        { encoding: "utf8" });
+    reindexed = r.status === 0;
+  }
+  const after = snapshotGraph();
+  const discovered = diffGraph(before, after);
+
+  const out = { decision, id, path: relative(ROOT, dest), reindexed, gate: reason,
+                discovered };
+  if (JSONOUT) console.log(JSON.stringify(out, null, 2));
+  else {
+    console.log(`\n${b(decision.toUpperCase())}  ${id}`);
+    console.log(`  -> ${out.path}`);
+    if (out.gate) console.log(`  ${out.gate}`);
+    if (decision === "stage") {
+      console.log(dim("  needs human approval before it enters team memory"));
+      console.log(dim(`  a reviewer releases it with: exmem approve ${id}`));
+    }
+    if (reindexed) console.log(dim("  index rebuilt"));
+    reportDiscovered(discovered);
+    console.log("");
+  }
+  return decision === "push" ? 0 : 3;
+}
+
+// ---------------------------------------------------------------- approve
+//
+// The gate stages a finding when it wants a human to look before the team does.
+// `approve` is that human saying yes, so the gate is deliberately NOT re-run:
+// the rule that held the file back asked for exactly this decision, and
+// re-running it would stage the same finding forever.
+//
+// The finding itself is promoted byte-for-byte. Class A is immutable — an
+// approval does not get to edit the claim it is approving.
+
+function cmdApprove() {
+  const raw = positional[1];
+  if (!raw) die("usage: exmem approve <finding-id>");
+  const id = String(raw).replace(/\.md$/, "");
+  const src = join(ROOT, "_pending", `${id}.md`);
+
+  if (!existsSync(src)) {
+    const dir = join(ROOT, "_pending");
+    const queued = existsSync(dir)
+      ? readdirSync(dir).filter(f => f.endsWith(".md")).map(f => basename(f, ".md"))
+      : [];
+    die(`no pending finding "${id}"\n` + (queued.length
+      ? `  awaiting review:\n${queued.map(q => `    ${q}`).join("\n")}`
+      : "  nothing is awaiting review"), 2);
+  }
+
+  const l = loadFinding(src);
+  if (l.error) die(`cannot read ${relative(ROOT, src)}: ${l.error}`);
+
+  const d = String(l.data.created).slice(0, 10).split("-");
+  const dest = join(ROOT, "findings", d[0], d[1], d[2], `${id}.md`);
+  if (existsSync(dest)) die(`${id} already exists at ${relative(ROOT, dest)} — findings are immutable`);
+
+  // A finding can sit in _pending/ across a schema change. Approving must not
+  // be the way an invalid file gets into the store.
+  const v = spawnSync(process.execPath,
+    [join(HERE, "exmem-validate.mjs"), src, "--quiet", "--root", ROOT], { encoding: "utf8" });
+  if (v.status !== 0) {
+    if (JSONOUT) console.log(JSON.stringify({ decision: "invalid", id, detail: v.stdout }));
+    else { console.error(v.stdout); console.error("NOT APPROVED — the staged finding fails schema validation."); }
+    return 1;
+  }
+
+  mkdirSync(dirname(dest), { recursive: true });
+  writeFileSync(dest, readFileSync(src));
+
+  // Same at-rest re-validation push does, for the same reason.
+  const post = spawnSync(process.execPath,
+    [join(HERE, "exmem-validate.mjs"), dest, "--quiet", "--root", ROOT], { encoding: "utf8" });
+  if (post.status !== 0) {
+    rmSync(dest);
+    if (JSONOUT) console.log(JSON.stringify({ decision: "invalid", id, reason: "at-rest validation", detail: post.stdout }));
+    else { console.error(post.stdout); console.error("ROLLED BACK — nothing moved, it is still pending."); }
+    return 1;
+  }
+  rmSync(src);                    // only once the promoted copy is proven good
+
+  const before = snapshotGraph();
+  const r = spawnSync(process.execPath, [join(HERE, "exmem-index.mjs"), "--quiet", "--root", ROOT],
+                      { encoding: "utf8" });
+  const discovered = diffGraph(before, snapshotGraph());
+
+  const out = { decision: "approve", id, path: relative(ROOT, dest),
+                approved_by: CFG.author || null, reindexed: r.status === 0, discovered };
+  if (JSONOUT) { console.log(JSON.stringify(out, null, 2)); return 0; }
+
+  console.log(`\n${b("APPROVED")}  ${id}`);
+  console.log(`  -> ${out.path}`);
+  console.log(dim(`  released by ${CFG.author || "an unnamed reviewer"} — it counts in consensus from now on`));
+  if (!CFG.author) {
+    console.log(dim(`  ! set 'author' in ${join(homedir(), ".exmem.conf")} so approvals name a person`));
+  }
+  if (out.reindexed) console.log(dim("  index rebuilt"));
+  reportDiscovered(discovered);
+  console.log("");
+  return 0;
+}
+
+function usage() {
+  console.log(`exmem — EXmemory client
+
+  exmem lookup <ioc>            what the team already knows
+  exmem pivot <ioc> [--hops N]  walk the graph outward (default 2)
+  exmem case <CASE-ID>          case timeline + linked cases
+  exmem ask "<question>"        assemble the material a question needs
+  exmem search <text>           literal substring, when you know the wording
+  exmem recent [--limit N]      newest findings
+  exmem stats                   corpus summary
+  exmem config                  resolved configuration
+  exmem push --file <path>      validate -> gate -> write -> reindex
+  exmem approve <finding-id>    release a staged finding from _pending/
+
+  --json    machine-readable
+  --lab     use the training corpus in lab/ (read-only practice)
+  --local   ignore the configured server; use the store in this repo
+  --root    brain root (overrides both config and --local)
+
+Input is refanged: 185.220.101[.]47 == 185.220.101.47 == ipv4:185.220.101.47
+Exit 2 = no result (not an error).`);
+}
+
+function cmdConfig() {
+  const out = {
+    mode: CFG.remote ? "remote" : "local",
+    remote: CFG.remote || null,
+    root: CFG.remote ? (CFG.root || "/srv/exmemory") : ROOT,
+    author: CFG.author || null,
+    ssh: CFG.ssh,
+    config_file: CFG._file || "(none — using defaults)",
+  };
+  if (JSONOUT) { console.log(JSON.stringify(out, null, 2)); return 0; }
+  console.log("");
+  for (const [k, v] of Object.entries(out)) console.log(`  ${k.padEnd(12)} ${v}`);
+  if (!CFG.author) console.log(dim(`\n  ! author unset — findings need a human. Set it in ${join(homedir(), ".exmem.conf")}`));
+  console.log("");
+  return 0;
+}
+
+// ---------------------------------------------------------------- remote
+//
+// In remote mode this process does no work: it re-invokes the SAME exmem on the
+// server over ssh. One implementation, one schema, one index — the client is a
+// transport, not a second codebase that could drift.
+
+const shq = s => `'${String(s).replace(/'/g, `'\\''`)}'`;
+
+function runRemote() {
+  const remoteRoot = CFG.root || "/srv/exmemory";
+  // Strip client-only flags; the server resolves its own paths.
+  const passthru = [];
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (["--remote", "--root", "--ssh", "--author", "--config"].includes(a)) {
+      if (argv[i + 1] && !argv[i + 1].startsWith("--")) i++;
+      continue;
+    }
+    if (a === "--local") continue;
+    if (a === "--file") { i++; continue; }        // sent over stdin instead
+    passthru.push(a);
+  }
+
+  let input;
+  if (cmd === "push") {
+    const src = flag("file");
+    if (!src || src === true) die("usage: exmem push --file <path>");
+    if (!existsSync(src)) die(`no such file: ${src}`);
+    input = readFileSync(src);
+    passthru.push("--stdin");                     // remote reads the finding from stdin
+  }
+  if (CFG.author && cmd === "push") passthru.push("--author", CFG.author);
+
+  // --local is mandatory, not cosmetic: without it a server that happens to
+  // have EXMEM_REMOTE in its own environment would delegate the call onward and
+  // recurse forever. The far end must always be the endpoint.
+  const remoteCmd = [`${remoteRoot}/bin/exmem`, ...passthru, "--root", remoteRoot, "--local"]
+    .map(shq).join(" ");
+
+  const r = spawnSync(CFG.ssh || "ssh",
+    ["-o", "BatchMode=yes", "-o", "ConnectTimeout=10", CFG.remote, remoteCmd],
+    { input, stdio: [input ? "pipe" : "inherit", "inherit", "inherit"] });
+
+  if (r.error) die(`ssh failed: ${r.error.message}`);
+  if (r.status === 255) die(`ssh could not reach ${CFG.remote} — check key, host, and network`);
+  return r.status ?? 1;
+}
+
+const COMMANDS = { lookup: cmdLookup, pivot: cmdPivot, case: cmdCase, search: cmdSearch,
+                   ask: cmdAsk, recent: cmdRecent, stats: cmdStats, push: cmdPush,
+                   approve: cmdApprove, config: cmdConfig };
+
+if (!cmd || cmd === "help" || argv.includes("--help")) { usage(); process.exit(0); }
+if (!COMMANDS[cmd]) { console.error(`unknown command: ${cmd}\n`); usage(); process.exit(1); }
+
+// `config` always reports the client's own view, never the server's.
+if (CFG.remote && cmd !== "config") process.exit(runRemote());
+process.exit(COMMANDS[cmd]() || 0);
